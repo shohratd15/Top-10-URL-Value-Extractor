@@ -1,0 +1,17 @@
+http://api.tech.com/item/121345 9
+http://api.tech.com/item/122345 350
+http://api.tech.com/item/123345 25
+http://api.tech.com/item/124345 231
+http://api.tech.com/item/125345 111
+http://api.tech.com/item/126345 500
+http://api.tech.com/item/127345 10
+http://api.tech.com/item/128345 400
+http://api.tech.com/item/129345 60
+http://api.tech.com/item/130345 700
+http://api.tech.com/item/131345 20
+http://api.tech.com/item/132345 800
+http://api.tech.com/item/141345 90
+http://api.tech.com/item/142345 351
+http://api.tech.com/item/143345 250
+http://api.tech.com/item/135345 236
+http://api.tech.com/item/138345 112
