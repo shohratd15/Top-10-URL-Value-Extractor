@@ -8,7 +8,7 @@ http://api.tech.com/item/127345 10
 http://api.tech.com/item/128345 400
 http://api.tech.com/item/129345 60
 http://api.tech.com/item/130345 700
-http://api.tech.com/item/131345 20
+http://api.tech.com/item/131345 1000000000000
 http://api.tech.com/item/132345 800
 http://api.tech.com/item/141345 90
 http://api.tech.com/item/142345 351

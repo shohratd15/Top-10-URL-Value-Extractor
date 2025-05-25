@@ -1,18 +1,18 @@
 package main
 
 import (
-	"bufio"
 	"container/heap"
 	"fmt"
+	"io"
 	"os"
+	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 )
 
 type Item struct {
-	val int
-	url string
+	val int64
+	url []byte
 }
 
 type PriorityQueue []*Item
@@ -44,14 +44,18 @@ func (pq *PriorityQueue) Pop() any {
 const (
 	argsNum         = 2
 	topN            = 10
-	workerPool      = 4
-	numSubStr       = 2
-	countParts      = 2
-	batchSizeLines  = 1000
-	batchSizeParsed = 100
+	readChanSize    = 5
+	readBufferSize  = 64 * 1024
+	batchSizeParsed = 1000
 )
 
-func readAndBatchLines(filePath string, lines chan<- []string, wg *sync.WaitGroup) {
+var workerPool int = runtime.NumCPU()
+
+type LineBuffer struct {
+	Data []byte
+}
+
+func readBufferBytes(filePath string, readBuffers chan<- *LineBuffer, wg *sync.WaitGroup) {
 	defer wg.Done()
 
 	file, err := os.Open(filePath)
@@ -63,63 +67,126 @@ func readAndBatchLines(filePath string, lines chan<- []string, wg *sync.WaitGrou
 
 	defer file.Close()
 
-	sc := bufio.NewScanner(file)
-	batch := make([]string, 0, batchSizeLines)
+	bufferPool := sync.Pool{
+		New: func() any {
+			b := make([]byte, readBufferSize)
+			return &b
+		},
+	}
 
-	for sc.Scan() {
-		batch = append(batch, sc.Text())
-		if len(batch) == batchSizeLines {
-			lines <- batch
-			batch = make([]string, 0, batchSizeLines)
+	var remainder []byte
+
+	for {
+		bufPtr, ok := bufferPool.Get().(*[]byte)
+		if !ok {
+			fmt.Print("Warning: could not convert to *[]byte")
+			return
 		}
+
+		buf := *bufPtr
+
+		n, err := file.Read(buf)
+		if err != nil && err != io.EOF {
+			fmt.Printf("Error reading file %v\n", err)
+			break
+		}
+
+		if n == 0 && err == io.EOF {
+			break
+		}
+
+		currentChunk := make([]byte, len(remainder)+n)
+		copy(currentChunk, remainder)
+		copy(currentChunk[len(remainder):], buf[:n])
+
+		lastNewLine := -1
+
+		for i := len(currentChunk) - 1; i >= 0; i-- {
+			if currentChunk[i] == '\n' {
+				lastNewLine = i
+				break
+			}
+		}
+
+		if lastNewLine == -1 {
+			remainder = currentChunk
+
+			bufferPool.Put(bufPtr)
+
+			continue
+		}
+
+		readBuffers <- &LineBuffer{Data: currentChunk[:lastNewLine+1]}
+		remainder = currentChunk[lastNewLine+1:]
+
+		bufferPool.Put(bufPtr)
 	}
 
-	if len(batch) > 0 {
-		lines <- batch
-	}
-
-	if err := sc.Err(); err != nil {
-		fmt.Printf("Error reading file %v\n", err)
+	if len(remainder) > 0 {
+		remainder = append(remainder, '\n')
+		readBuffers <- &LineBuffer{Data: remainder}
 	}
 }
 
-func startWorkers(lines <-chan []string, parsedItems chan<- []*Item, wg *sync.WaitGroup) {
+func startWorkers(readBuffers <-chan *LineBuffer, parsedItems chan<- []*Item, wg *sync.WaitGroup) {
 	for i := 0; i < workerPool; i++ {
 		wg.Add(1)
 
-		go func() {
-			defer wg.Done()
-			workedParsedBatch := make([]*Item, 0, batchSizeParsed)
+		go worker(readBuffers, parsedItems, wg)
+	}
+}
 
-			for batchOfLines := range lines {
-				for _, line := range batchOfLines {
-					parts := strings.SplitN(line, " ", numSubStr)
+func worker(readBuffers <-chan *LineBuffer, parsedItems chan<- []*Item, wg *sync.WaitGroup) {
+	defer wg.Done()
+	workerParsedBatch := make([]*Item, 0, batchSizeParsed)
 
-					if len(parts) != countParts {
-						fmt.Println("Warning: The line is not correct")
-						continue
-					}
-					url := parts[0]
+	for lineBuf := range readBuffers {
+		data := lineBuf.Data
 
-					val, err := strconv.Atoi(parts[1])
-					if err != nil {
-						fmt.Println("Warning: String could not be converted to number")
-						continue
-					}
+		start := 0
 
-					workedParsedBatch = append(workedParsedBatch, &Item{val: val, url: url})
+		for i := 0; i < len(data); i++ {
+			if data[i] == '\n' {
+				lineBytes := data[start:i]
+				start = i + 1
+				spaceIndex := -1
 
-					if len(workedParsedBatch) == batchSizeParsed {
-						parsedItems <- workedParsedBatch
-						workedParsedBatch = make([]*Item, 0, batchSizeParsed)
+				for j := 0; j < len(lineBytes); j++ {
+					if lineBytes[j] == ' ' {
+						spaceIndex = j
+						break
 					}
 				}
-			}
 
-			if len(workedParsedBatch) > 0 {
-				parsedItems <- workedParsedBatch
+				if spaceIndex == -1 {
+					fmt.Println("Warning: the line is incorrect")
+					continue
+				}
+
+				urlBytes := lineBytes[:spaceIndex]
+				valBytes := lineBytes[spaceIndex+1:]
+
+				val, err := strconv.ParseInt(string(valBytes), 10, 64)
+				if err != nil {
+					fmt.Println("Warning: the value is not parsed to int")
+					continue
+				}
+
+				url := make([]byte, len(urlBytes))
+				copy(url, urlBytes)
+
+				workerParsedBatch = append(workerParsedBatch, &Item{url: url, val: val})
+
+				if len(workerParsedBatch) == batchSizeParsed {
+					parsedItems <- workerParsedBatch
+					workerParsedBatch = make([]*Item, 0, batchSizeParsed)
+				}
 			}
-		}()
+		}
+	}
+
+	if len(workerParsedBatch) > 0 {
+		parsedItems <- workerParsedBatch
 	}
 }
 
@@ -144,8 +211,9 @@ func main() {
 		os.Exit(1)
 	}
 
+	runtime.GOMAXPROCS(workerPool)
 	filePath := os.Args[1]
-	lines := make(chan []string)
+	readBuffers := make(chan *LineBuffer, readChanSize)
 	parsedItems := make(chan []*Item)
 	var wgReader sync.WaitGroup
 	var wgWorkers sync.WaitGroup
@@ -153,13 +221,13 @@ func main() {
 
 	wgReader.Add(1)
 
-	go readAndBatchLines(filePath, lines, &wgReader)
+	go readBufferBytes(filePath, readBuffers, &wgReader)
 
-	startWorkers(lines, parsedItems, &wgWorkers)
+	startWorkers(readBuffers, parsedItems, &wgWorkers)
 
 	go func() {
 		wgReader.Wait()
-		close(lines)
+		close(readBuffers)
 	}()
 
 	go func() {
@@ -188,6 +256,6 @@ func main() {
 	}
 
 	for i := len(results) - 1; i >= 0; i-- {
-		fmt.Println(results[i].url)
+		fmt.Println(string(results[i].url))
 	}
 }
