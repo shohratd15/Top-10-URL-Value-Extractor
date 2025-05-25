@@ -45,7 +45,7 @@ const (
 	argsNum         = 2
 	topN            = 10
 	readChanSize    = 5
-	readBufferSize  = 64 * 1024
+	chunkLinesize   = 64 * 1024
 	batchSizeParsed = 1000
 )
 
@@ -55,92 +55,78 @@ type LineBuffer struct {
 	Data []byte
 }
 
-func readBufferBytes(filePath string, readBuffers chan<- *LineBuffer, wg *sync.WaitGroup) {
+func readBufferBytes(filePath string, chunkLines chan<- *LineBuffer, wg *sync.WaitGroup) {
 	defer wg.Done()
 
 	file, err := os.Open(filePath)
 	if err != nil {
 		fmt.Printf("Error opening file: %v\n", err)
-
 		return
 	}
-
 	defer file.Close()
 
-	bufferPool := sync.Pool{
-		New: func() any {
-			b := make([]byte, readBufferSize)
-			return &b
-		},
-	}
-
+	buf := make([]byte, chunkLinesize)
 	var remainder []byte
 
 	for {
-		bufPtr, ok := bufferPool.Get().(*[]byte)
-		if !ok {
-			fmt.Print("Warning: could not convert to *[]byte")
-			return
-		}
-
-		buf := *bufPtr
-
 		n, err := file.Read(buf)
 		if err != nil && err != io.EOF {
-			fmt.Printf("Error reading file %v\n", err)
-			break
+			fmt.Printf("Error reading file: %v\n", err)
+			return
 		}
 
 		if n == 0 && err == io.EOF {
 			break
 		}
 
-		currentChunk := make([]byte, len(remainder)+n)
-		copy(currentChunk, remainder)
-		copy(currentChunk[len(remainder):], buf[:n])
+		data := append(remainder, buf[:n]...)
 
-		lastNewLine := -1
+		lastNewline := -1
 
-		for i := len(currentChunk) - 1; i >= 0; i-- {
-			if currentChunk[i] == '\n' {
-				lastNewLine = i
+		for i := len(data) - 1; i >= 0; i-- {
+			if data[i] == '\n' {
+				lastNewline = i
 				break
 			}
 		}
 
-		if lastNewLine == -1 {
-			remainder = currentChunk
-
-			bufferPool.Put(bufPtr)
-
+		if lastNewline == -1 {
+			remainder = data
 			continue
 		}
 
-		readBuffers <- &LineBuffer{Data: currentChunk[:lastNewLine+1]}
-		remainder = currentChunk[lastNewLine+1:]
+		readChunk := make([]byte, lastNewline+1)
+		copy(readChunk, data[:lastNewline+1])
+		chunkLines <- &LineBuffer{Data: readChunk}
 
-		bufferPool.Put(bufPtr)
+		remainder = make([]byte, len(data[lastNewline+1:]))
+		copy(remainder, data[lastNewline+1:])
+
+		if err == io.EOF {
+			break
+		}
 	}
 
 	if len(remainder) > 0 {
-		remainder = append(remainder, '\n')
-		readBuffers <- &LineBuffer{Data: remainder}
+		remainderCopy := append([]byte(nil), remainder...)
+		remainderCopy = append(remainderCopy, '\n')
+		chunkLines <- &LineBuffer{Data: remainderCopy}
 	}
 }
 
-func startWorkers(readBuffers <-chan *LineBuffer, parsedItems chan<- []*Item, wg *sync.WaitGroup) {
+func startWorkers(chunkLines <-chan *LineBuffer, parsedBatches chan<- []*Item, wg *sync.WaitGroup) {
 	for i := 0; i < workerPool; i++ {
 		wg.Add(1)
 
-		go worker(readBuffers, parsedItems, wg)
+		go worker(chunkLines, parsedBatches, wg)
 	}
 }
 
-func worker(readBuffers <-chan *LineBuffer, parsedItems chan<- []*Item, wg *sync.WaitGroup) {
+func worker(chunkLines <-chan *LineBuffer, parsedBatches chan<- []*Item, wg *sync.WaitGroup) {
 	defer wg.Done()
 	workerParsedBatch := make([]*Item, 0, batchSizeParsed)
 
-	for lineBuf := range readBuffers {
+	for lineBuf := range chunkLines {
 		data := lineBuf.Data
 
 		start := 0
@@ -178,7 +164,7 @@ func worker(readBuffers <-chan *LineBuffer, parsedItems chan<- []*Item, wg *sync
 				workerParsedBatch = append(workerParsedBatch, &Item{url: url, val: val})
 
 				if len(workerParsedBatch) == batchSizeParsed {
-					parsedItems <- workerParsedBatch
+					parsedBatches <- workerParsedBatch
 					workerParsedBatch = make([]*Item, 0, batchSizeParsed)
 				}
 			}
@@ -186,14 +172,14 @@ func worker(readBuffers <-chan *LineBuffer, parsedItems chan<- []*Item, wg *sync
 	}
 
 	if len(workerParsedBatch) > 0 {
-		parsedItems <- workerParsedBatch
+		parsedBatches <- workerParsedBatch
 	}
 }
 
-func manageHeap(parsedItems <-chan []*Item, pq *PriorityQueue, wg *sync.WaitGroup) {
+func manageHeap(parsedBatches <-chan []*Item, pq *PriorityQueue, wg *sync.WaitGroup) {
 	defer wg.Done()
 
-	for batchOfItems := range parsedItems {
+	for batchOfItems := range parsedBatches {
 		for _, item := range batchOfItems {
 			if pq.Len() < topN {
 				heap.Push(pq, item)
@@ -213,33 +199,33 @@ func main() {
 
 	runtime.GOMAXPROCS(workerPool)
 	filePath := os.Args[1]
-	readBuffers := make(chan *LineBuffer, readChanSize)
-	parsedItems := make(chan []*Item)
+	chunkLines := make(chan *LineBuffer, readChanSize)
+	parsedBatches := make(chan []*Item)
 	var wgReader sync.WaitGroup
 	var wgWorkers sync.WaitGroup
 	var wgHeap sync.WaitGroup
 
 	wgReader.Add(1)
 
-	go readBufferBytes(filePath, readBuffers, &wgReader)
+	go readBufferBytes(filePath, chunkLines, &wgReader)
 
-	startWorkers(readBuffers, parsedItems, &wgWorkers)
+	startWorkers(chunkLines, parsedBatches, &wgWorkers)
 
 	go func() {
 		wgReader.Wait()
-		close(readBuffers)
+		close(chunkLines)
 	}()
 
 	go func() {
 		wgWorkers.Wait()
-		close(parsedItems)
+		close(parsedBatches)
 	}()
 
 	pq := make(PriorityQueue, 0)
 	heap.Init(&pq)
 	wgHeap.Add(1)
 
-	go manageHeap(parsedItems, &pq, &wgHeap)
+	go manageHeap(parsedBatches, &pq, &wgHeap)
 
 	wgHeap.Wait()
 
